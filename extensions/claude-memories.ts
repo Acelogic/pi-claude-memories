@@ -65,6 +65,14 @@ function indexEnabled(): boolean {
 	return !["0", "false", "no", "off"].includes(raw);
 }
 
+function isAncestorOf(dir: string, descendant: string): boolean {
+	const a = path.resolve(dir);
+	const b = path.resolve(descendant);
+	if (a === b) return true;
+	const withSep = a.endsWith(path.sep) ? a : a + path.sep;
+	return b.startsWith(withSep);
+}
+
 function safeRead(p: string): string | null {
 	try {
 		const stat = fs.statSync(p);
@@ -151,18 +159,33 @@ function scan(cwd: string): MemorySource[] {
 		}
 	}
 
+	// pi's DefaultResourceLoader already walks cwd→root for CLAUDE.md/AGENTS.md
+	// and checks ~/.pi/agent/CLAUDE.md. We must only load files pi misses to avoid
+	// double-injecting content into the system prompt.
+	// Paths pi covers (skip): cwd/CLAUDE.md, and any ancestor dir's CLAUDE.md.
+	// Paths pi does NOT cover (load): cwd/.claude/CLAUDE.md (nested subdir), and
+	// ~/.claude/CLAUDE.md when it is not an ancestor of cwd.
 	const claudeMdCandidates: Array<{ abs: string; label: string; scope: "project" | "user" }> = [
-		{ abs: path.join(cwd, "CLAUDE.md"), label: "./CLAUDE.md", scope: "project" },
 		{ abs: path.join(cwd, ".claude", "CLAUDE.md"), label: "./.claude/CLAUDE.md", scope: "project" },
-		{ abs: path.join(root, "CLAUDE.md"), label: "~/.claude/CLAUDE.md", scope: "user" },
 	];
+	if (!isAncestorOf(root, cwd)) {
+		claudeMdCandidates.push({
+			abs: path.join(root, "CLAUDE.md"),
+			label: "~/.claude/CLAUDE.md",
+			scope: "user",
+		});
+	}
+	const seenPaths = new Set(found.map((s) => s.path));
 	for (const cand of claudeMdCandidates) {
-		const content = safeRead(cand.abs);
+		const resolved = path.resolve(cand.abs);
+		if (seenPaths.has(resolved)) continue;
+		const content = safeRead(resolved);
 		if (content == null) continue;
+		seenPaths.add(resolved);
 		found.push({
 			id: cand.label,
 			label: cand.label,
-			path: cand.abs,
+			path: resolved,
 			content,
 			kind: "claude-md",
 			scope: cand.scope,
@@ -179,7 +202,7 @@ function buildIndexBlock(sources: MemorySource[]): string {
 
 ## Claude Memories (read-only, available via read tool)
 
-The following Claude Code memory and instruction files exist and can be opened with the read tool when their content is relevant:
+The following Claude Code memory and instruction files exist and can be opened with the read tool when their content is relevant. CLAUDE.md / AGENTS.md files along cwd's ancestor chain are omitted here because pi already auto-loads them.
 
 ${lines.join("\n")}
 `;
