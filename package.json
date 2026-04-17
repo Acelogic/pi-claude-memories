@@ -1,0 +1,16 @@
+{
+  "name": "pi-claude-memories",
+  "version": "0.1.0",
+  "description": "Pi extension that reads Claude Code's memory files (MEMORY.md, CLAUDE.md) and injects them into pi sessions on demand.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Acelogic/pi-claude-memories.git"
+  },
+  "keywords": ["pi-package", "pi", "claude", "memory", "extension"],
+  "peerDependencies": {
+    "@mariozechner/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": ["./extensions"]
+  }
+}
