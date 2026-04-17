@@ -56,6 +56,47 @@ Or add to `~/.pi/agent/settings.json`:
 }
 ```
 
+## Update
+
+Pull the latest commit on the default branch:
+
+```bash
+pi update git:github.com/Acelogic/pi-claude-memories
+```
+
+Or update every installed package at once:
+
+```bash
+pi update
+```
+
+Reload the running session to pick up the new code:
+
+```text
+/reload
+```
+
+### Pinning
+
+`pi update` **skips pinned sources**. To pin to a tag (reproducible), install it with the tag suffix:
+
+```bash
+pi install git:github.com/Acelogic/pi-claude-memories@v0.1.0
+```
+
+To move to a newer tag later, reinstall with the new tag:
+
+```bash
+pi install git:github.com/Acelogic/pi-claude-memories@v0.2.0
+```
+
+### Inspect / remove
+
+```bash
+pi list
+pi remove git:github.com/Acelogic/pi-claude-memories
+```
+
 ## Environment overrides
 
 - `PI_CLAUDE_MEMORIES_DIR` — override Claude config root (default `~/.claude`)
