@@ -17,6 +17,11 @@ const DEFAULT_TRIGGERS = [
 	"@memories",
 ];
 const DEFAULT_MAX_BYTES = 200_000;
+const MAX_IMPORT_DEPTH = 5;
+
+const ORANGE = "\x1b[38;5;208m";
+const RESET = "\x1b[0m";
+const LABEL = `${ORANGE}Claude Memories${RESET}`;
 
 type MemorySource = {
 	id: string;
@@ -27,20 +32,13 @@ type MemorySource = {
 	scope: "project" | "user";
 };
 
-let cached: MemorySource[] = [];
-let forceInjectNext = false;
-
 function claudeRoot(): string {
 	const override = process.env.PI_CLAUDE_MEMORIES_DIR?.trim();
 	return override || path.join(os.homedir(), ".claude");
 }
 
-function encodeCwd(cwd: string): string {
-	return cwd.replace(/\//g, "-");
-}
-
-function userProjectSlug(): string {
-	return encodeCwd(os.homedir());
+function encodePath(p: string): string {
+	return p.replace(/\//g, "-");
 }
 
 function maxBytes(): number {
@@ -73,6 +71,20 @@ function isAncestorOf(dir: string, descendant: string): boolean {
 	return b.startsWith(withSep);
 }
 
+function ancestorDirs(cwd: string): string[] {
+	const out: string[] = [];
+	let current = path.resolve(cwd);
+	const root = path.parse(current).root;
+	while (true) {
+		out.push(current);
+		if (current === root) break;
+		const parent = path.dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return out;
+}
+
 function safeRead(p: string): string | null {
 	try {
 		const stat = fs.statSync(p);
@@ -83,88 +95,143 @@ function safeRead(p: string): string | null {
 	}
 }
 
-function collectReferenced(memoryDir: string, indexContent: string): MemorySource[] {
-	const results: MemorySource[] = [];
-	const seen = new Set<string>();
-	const linkRegex = /\[[^\]]+\]\(([^)]+\.md)\)/g;
-	const bareRegex = /(?:^|\s)([\w.-]+\.md)\b/g;
+function expandHome(p: string): string {
+	if (p === "~") return os.homedir();
+	if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+	return p;
+}
 
-	const candidates = new Set<string>();
-	for (const m of indexContent.matchAll(linkRegex)) {
-		if (m[1] && !m[1].startsWith("http")) candidates.add(m[1]);
-	}
-	for (const m of indexContent.matchAll(bareRegex)) {
-		if (m[1] && m[1].toLowerCase() !== "memory.md") candidates.add(m[1]);
-	}
+function resolveImportTarget(rawRef: string, fromFile: string): string | null {
+	const ref = expandHome(rawRef.trim());
+	if (!ref.toLowerCase().endsWith(".md")) return null;
+	const baseDir = path.dirname(fromFile);
+	const abs = path.isAbsolute(ref) ? path.resolve(ref) : path.resolve(baseDir, ref);
+	return abs;
+}
 
-	for (const rel of candidates) {
-		const abs = path.resolve(memoryDir, rel);
-		if (seen.has(abs)) continue;
-		if (!abs.startsWith(memoryDir + path.sep)) continue;
-		const content = safeRead(abs);
-		if (content == null) continue;
-		seen.add(abs);
-		results.push({
-			id: rel,
-			label: rel,
+function extractReferences(content: string): string[] {
+	const refs = new Set<string>();
+	// Markdown links: [text](path.md) — skip http(s) and mailto
+	const linkRegex = /\[[^\]]+\]\(([^)\s]+\.md)\)/g;
+	for (const m of content.matchAll(linkRegex)) {
+		const target = m[1];
+		if (!target) continue;
+		if (/^(https?|mailto|data):/i.test(target)) continue;
+		refs.add(target);
+	}
+	// Claude @imports: @path/to/file.md — preceded by whitespace, start-of-line, or `(`
+	const importRegex = /(?:^|[\s(])@((?:~\/|\.{0,2}\/|\/)?[^\s)@]+\.md)(?=[\s)]|[.,;:!?]|$)/gm;
+	for (const m of content.matchAll(importRegex)) {
+		const target = m[1];
+		if (target) refs.add(target);
+	}
+	return [...refs];
+}
+
+type GatherOptions = {
+	allowedRoots: string[];
+	visited: Set<string>;
+	sources: MemorySource[];
+	scope: "project" | "user";
+	idPrefix: string;
+};
+
+function gatherTransitively(
+	file: string,
+	content: string,
+	depth: number,
+	opts: GatherOptions,
+): void {
+	if (depth > MAX_IMPORT_DEPTH) return;
+	for (const ref of extractReferences(content)) {
+		const abs = resolveImportTarget(ref, file);
+		if (!abs) continue;
+		if (opts.visited.has(abs)) continue;
+		const inAllowed = opts.allowedRoots.some((root) => isAncestorOf(root, abs));
+		if (!inAllowed) continue;
+		const body = safeRead(abs);
+		if (body == null) continue;
+		opts.visited.add(abs);
+		opts.sources.push({
+			id: `${opts.idPrefix}/${path.basename(abs)}`,
+			label: path.basename(abs),
 			path: abs,
-			content,
+			content: body,
 			kind: "memory-file",
-			scope: "user",
+			scope: opts.scope,
 		});
+		gatherTransitively(abs, body, depth + 1, opts);
 	}
+}
 
-	return results;
+function findProjectMemoryDir(cwd: string, root: string): string | null {
+	const userHome = path.resolve(os.homedir());
+	for (const dir of ancestorDirs(cwd)) {
+		if (path.resolve(dir) === userHome) continue;
+		const candidate = path.join(root, "projects", encodePath(dir), "memory", "MEMORY.md");
+		if (safeRead(candidate) != null) return path.dirname(candidate);
+	}
+	return null;
 }
 
 function scan(cwd: string): MemorySource[] {
 	const found: MemorySource[] = [];
 	const root = claudeRoot();
+	const visited = new Set<string>();
 
-	const projectMemoryDir = path.join(root, "projects", encodeCwd(cwd), "memory");
-	const projectMemoryIndex = path.join(projectMemoryDir, "MEMORY.md");
-	const projectIndexContent = safeRead(projectMemoryIndex);
-	if (projectIndexContent != null) {
-		found.push({
-			id: "project/MEMORY.md",
-			label: `project memory index (${projectMemoryIndex})`,
-			path: projectMemoryIndex,
-			content: projectIndexContent,
-			kind: "memory-index",
-			scope: "project",
-		});
-		for (const ref of collectReferenced(projectMemoryDir, projectIndexContent)) {
-			found.push({ ...ref, id: `project/${ref.id}`, scope: "project" });
+	const projectMemoryDir = findProjectMemoryDir(cwd, root);
+	if (projectMemoryDir) {
+		const indexPath = path.join(projectMemoryDir, "MEMORY.md");
+		const indexContent = safeRead(indexPath);
+		if (indexContent != null) {
+			visited.add(indexPath);
+			found.push({
+				id: "project/MEMORY.md",
+				label: "project memory index",
+				path: indexPath,
+				content: indexContent,
+				kind: "memory-index",
+				scope: "project",
+			});
+			gatherTransitively(indexPath, indexContent, 1, {
+				allowedRoots: [projectMemoryDir, root],
+				visited,
+				sources: found,
+				scope: "project",
+				idPrefix: "project",
+			});
 		}
 	}
 
-	const userSlug = userProjectSlug();
-	const projectSlug = encodeCwd(cwd);
-	if (userSlug !== projectSlug) {
-		const userMemoryDir = path.join(root, "projects", userSlug, "memory");
-		const userMemoryIndex = path.join(userMemoryDir, "MEMORY.md");
-		const userIndexContent = safeRead(userMemoryIndex);
+	const userSlug = encodePath(os.homedir());
+	const userMemoryDir = path.join(root, "projects", userSlug, "memory");
+	const userIndexPath = path.join(userMemoryDir, "MEMORY.md");
+	if (!visited.has(userIndexPath)) {
+		const userIndexContent = safeRead(userIndexPath);
 		if (userIndexContent != null) {
+			visited.add(userIndexPath);
 			found.push({
 				id: "user/MEMORY.md",
-				label: `user memory index (${userMemoryIndex})`,
-				path: userMemoryIndex,
+				label: "user memory index",
+				path: userIndexPath,
 				content: userIndexContent,
 				kind: "memory-index",
 				scope: "user",
 			});
-			for (const ref of collectReferenced(userMemoryDir, userIndexContent)) {
-				found.push({ ...ref, id: `user/${ref.id}`, scope: "user" });
-			}
+			gatherTransitively(userIndexPath, userIndexContent, 1, {
+				allowedRoots: [userMemoryDir, root],
+				visited,
+				sources: found,
+				scope: "user",
+				idPrefix: "user",
+			});
 		}
 	}
 
-	// pi's DefaultResourceLoader already walks cwd→root for CLAUDE.md/AGENTS.md
-	// and checks ~/.pi/agent/CLAUDE.md. We must only load files pi misses to avoid
-	// double-injecting content into the system prompt.
-	// Paths pi covers (skip): cwd/CLAUDE.md, and any ancestor dir's CLAUDE.md.
-	// Paths pi does NOT cover (load): cwd/.claude/CLAUDE.md (nested subdir), and
-	// ~/.claude/CLAUDE.md when it is not an ancestor of cwd.
+	// pi's DefaultResourceLoader already walks cwd→root for CLAUDE.md/AGENTS.md and
+	// checks ~/.pi/agent/CLAUDE.md, so we only load files it misses:
+	// - cwd/.claude/CLAUDE.md (pi doesn't descend into subdirs)
+	// - ~/.claude/CLAUDE.md when ~/.claude is not an ancestor of cwd
 	const claudeMdCandidates: Array<{ abs: string; label: string; scope: "project" | "user" }> = [
 		{ abs: path.join(cwd, ".claude", "CLAUDE.md"), label: "./.claude/CLAUDE.md", scope: "project" },
 	];
@@ -175,13 +242,12 @@ function scan(cwd: string): MemorySource[] {
 			scope: "user",
 		});
 	}
-	const seenPaths = new Set(found.map((s) => s.path));
 	for (const cand of claudeMdCandidates) {
 		const resolved = path.resolve(cand.abs);
-		if (seenPaths.has(resolved)) continue;
+		if (visited.has(resolved)) continue;
 		const content = safeRead(resolved);
 		if (content == null) continue;
-		seenPaths.add(resolved);
+		visited.add(resolved);
 		found.push({
 			id: cand.label,
 			label: cand.label,
@@ -242,18 +308,19 @@ function matchTrigger(text: string): { matched: boolean; stripped: string } {
 	return { matched: false, stripped: text };
 }
 
-function setStatus(ctx: ExtensionContext) {
-	if (cached.length === 0) {
-		ctx.ui.setStatus(STATUS_ID, "Claude memories: none found");
-	} else {
-		ctx.ui.setStatus(STATUS_ID, `Claude memories: ${cached.length} file(s)`);
-	}
-}
-
 export default function claudeMemoriesExtension(pi: ExtensionAPI) {
+	let cached: MemorySource[] = [];
+	let forceInjectNext = false;
+
+	function updateStatus(ctx: ExtensionContext) {
+		const suffix =
+			cached.length === 0 ? "none found" : `${cached.length} file(s)`;
+		ctx.ui.setStatus(STATUS_ID, `${LABEL}: ${suffix}`);
+	}
+
 	pi.on("session_start", async (_event, ctx) => {
 		cached = scan(ctx.cwd);
-		setStatus(ctx);
+		updateStatus(ctx);
 	});
 
 	pi.on("before_agent_start", async (event) => {
@@ -284,7 +351,7 @@ export default function claudeMemoriesExtension(pi: ExtensionAPI) {
 		description: "Rescan Claude memory and CLAUDE.md locations",
 		handler: async (_args, ctx) => {
 			cached = scan(ctx.cwd);
-			setStatus(ctx);
+			updateStatus(ctx);
 			ctx.ui.notify(
 				cached.length === 0
 					? "No Claude memory files found."
