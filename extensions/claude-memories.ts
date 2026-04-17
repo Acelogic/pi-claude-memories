@@ -266,7 +266,7 @@ export default function claudeMemoriesExtension(pi: ExtensionAPI) {
 				cached.length === 0
 					? "No Claude memory files found."
 					: `Claude memories: ${cached.length} file(s) cached.`,
-				cached.length === 0 ? "warning" : "success",
+				cached.length === 0 ? "warning" : "info",
 			);
 		},
 	});
@@ -325,7 +325,7 @@ export default function claudeMemoriesExtension(pi: ExtensionAPI) {
 			forceInjectNext = true;
 			ctx.ui.notify(
 				`Will inject ${cached.length} memory file(s) on the next turn.`,
-				"success",
+				"info",
 			);
 		},
 	});
