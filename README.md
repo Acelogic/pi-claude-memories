@@ -1,6 +1,6 @@
 # pi-claude-memories
 
-A [pi](https://github.com/mariozechner/pi-coding-agent) extension that makes pi aware of Claude Code's memory system (`MEMORY.md`, `CLAUDE.md`).
+A [pi](https://github.com/earendil-works/pi-coding-agent) extension that makes pi aware of Claude Code's memory system (`MEMORY.md`, `CLAUDE.md`).
 
 Read-only: this extension never writes to Claude's memory files. Use Claude Code to update them.
 
